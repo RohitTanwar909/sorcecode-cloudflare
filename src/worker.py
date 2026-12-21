@@ -1,4 +1,6 @@
-import re
+import json
+from urllib.parse import urlencode
+
 from urllib.parse import urljoin
 
 from bs4 import BeautifulSoup
@@ -8,6 +10,8 @@ from js import fetch
 from workers import wsgi
 
 app = Flask(__name__)
+
+BACKEND_API = "http://supabase-sorce-qdlqy0-838649-80-225-241-163.sslip.io/api/extract"
 
 HEADERS = {
     "User-Agent": (
@@ -115,37 +119,46 @@ def api_extract():
     if not url.startswith(("http://", "https://")):
         return jsonify({"success": False, "error": "URL must start with http:// or https://"}), 400
 
+    # Cloudflare is a proxy only: the SSLIP Flask server fetches the target page
+    # and performs extraction, so all deployments use the same fetching backend.
     try:
-        options = to_js({"headers": HEADERS, "redirect": "follow"})
-        response = run_sync(fetch(url, options))
+        backend_url = BACKEND_API + "?" + urlencode({"url": url})
+        options = to_js({
+            "headers": {"Accept": "application/json"},
+            "redirect": "follow",
+        })
+        response = run_sync(fetch(backend_url, options))
         status_code = int(response.status)
-        final_url = str(response.url)
-        content_type = str(response.headers.get("content-type") or "")
-        if not response.ok:
+        body = str(run_sync(response.text()))
+
+        try:
+            payload = json.loads(body)
+        except Exception:
             return jsonify({
                 "success": False,
-                "requested_url": url,
-                "final_url": final_url,
-                "status_code": status_code,
-                "error": f"Upstream server returned HTTP {status_code}",
+                "error": "Extractor backend returned a non-JSON response",
+                "backend_status": status_code,
+                "backend_response": body[:1000],
             }), 502
 
-        html = str(run_sync(response.text()))
-        urls = extract_urls(final_url, html)
-        return jsonify({
-            "success": True,
-            "requested_url": url,
-            "final_url": final_url,
-            "status_code": status_code,
-            "content_type": content_type,
-            "source_size": len(html),
-            "count": len(urls),
-            "urls": urls,
-        })
+        if not isinstance(payload, dict):
+            return jsonify({
+                "success": False,
+                "error": "Extractor backend returned an unexpected JSON format",
+            }), 502
+
+        # Preserve the backend's extraction result and response fields.
+        if not response.ok:
+            return jsonify(payload), status_code if 400 <= status_code <= 599 else 502
+        return jsonify(payload), 200
+
     except Exception as exc:
-        message = str(exc)
-        status = 504 if "timeout" in message.lower() else 502
-        return jsonify({"success": False, "error": message}), status
+        return jsonify({
+            "success": False,
+            "error": "Could not reach the SSLIP extractor backend",
+            "details": str(exc),
+            "backend": BACKEND_API,
+        }), 502
 
 
 @app.route("/health", methods=["GET"])
